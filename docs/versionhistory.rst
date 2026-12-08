@@ -7,6 +7,9 @@ This library adheres to `Semantic Versioning 2.0 <http://semver.org/>`_.
 
 **UNRELEASED**
 
+- Greatly improved the performance of canonical encoding (``canonical=True``) for large maps and
+  sets by performing the key encoding, sorting and output natively in Rust instead of calling
+  back into Python's ``sorted()``; the emitted bytes and exception behavior are unchanged
 - Fixed the decoder accepting a non-integer numerator or denominator in a rational number (tag 30)
   (`#379 <https://github.com/agronholm/cbor2/pull/379>`_; PR by @amirulian)
 

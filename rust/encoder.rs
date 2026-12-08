@@ -21,9 +21,43 @@ type EncoderLookupVec = Vec<(Py<PyType>, EncoderFn)>;
 
 static DATETIME_COMBINE_FUNC: PyImportable = PyImportable::new("datetime", "datetime.combine");
 static TZINFO_TYPE: PyImportable = PyImportable::new("datetime", "tzinfo");
-static SORTED_FUNC: PyImportable = PyImportable::new("builtins", "sorted");
 static ZERO_TIME: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static STDLIB_ENCODERS: PyOnceLock<EncoderLookupVec> = PyOnceLock::new();
+
+/// A map entry (or set element) paired with the CBOR encoding of its key.
+///
+/// Canonical CBOR sorts keys by the length of their encoded representation first, and then by
+/// the encoded bytes themselves, which is the same ordering Python's tuple comparison gives for
+/// the ``(length, bytes)`` pairs previously produced via ``sorted(..., key=...)``.
+///
+/// All encoded keys live in a single shared buffer (``SortEntries::encoded``) referenced by
+/// offsets, so encoding a large collection needs just one big allocation instead of one small
+/// allocation per key.
+struct SortEntry<'py> {
+    key: Bound<'py, PyAny>,
+    value: Option<Bound<'py, PyAny>>,
+    /// Half-open range of the key's encoding inside ``SortEntries::encoded``
+    encoded_range: std::ops::Range<usize>,
+    /// Whether the key was produced by the shallow scalar encoder and therefore matches the
+    /// bytes the regular encoder would emit for the key
+    shallow: bool,
+    /// Position of the entry before sorting, used as a tiebreaker so the ordering of keys with
+    /// identical encodings matches Python's stable ``sorted()``
+    index: usize,
+}
+
+/// The sorted entries of a canonical map or set together with the flat buffer holding the
+/// encoded sort keys.
+struct SortEntries<'py> {
+    entries: Vec<SortEntry<'py>>,
+    encoded: Vec<u8>,
+}
+
+impl<'py> SortEntries<'py> {
+    fn encoded_of(&self, entry: &SortEntry<'_>) -> &[u8] {
+        &self.encoded[entry.encoded_range.clone()]
+    }
+}
 
 /// Wrap the given encoder function to gracefully handle cyclic data
 /// structures.
@@ -348,6 +382,214 @@ impl CBOREncoder {
 
                 Ok(false)
             }
+        }
+    }
+
+    /// Write a CBOR head (major tag + length argument) directly into ``out`` without touching
+    /// the encoder's output buffer or flushing logic.
+    fn write_length_into(out: &mut Vec<u8>, major_tag: u8, length: u64) {
+        let major_tag = major_tag << 5;
+        match length {
+            ..24 => out.push(major_tag | length as u8),
+            24..256 => {
+                out.push(major_tag | 24);
+                out.extend_from_slice(&(length as u8).to_be_bytes());
+            }
+            256..65536 => {
+                out.push(major_tag | 25);
+                out.extend_from_slice(&(length as u16).to_be_bytes());
+            }
+            65536..=4294967295 => {
+                out.push(major_tag | 26);
+                out.extend_from_slice(&(length as u32).to_be_bytes());
+            }
+            _ => {
+                out.push(major_tag | 27);
+                out.extend_from_slice(&length.to_be_bytes());
+            }
+        }
+    }
+
+    /// Encode the most common key types (strings, bytes, ints, floats, bools, None,
+    /// bytearrays) directly into ``out``.
+    ///
+    /// The encodings of these scalar types do not depend on value sharing, string referencing
+    /// or any other encoder state, so they can be serialized for the canonical sort key without
+    /// the full recursive machinery. Returns ``false`` for anything that requires the full
+    /// encoder (containers, semantic tags, custom encoders, ...).
+    fn encode_shallow_key(
+        out: &mut Vec<u8>,
+        canonical: bool,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        // Ordered by expected frequency in map keys / set elements: strings first, then
+        // integers (booleans must be checked before integers because bool is a subclass of
+        // int), followed by the other scalar types
+        if let Ok(string) = key.cast::<PyString>() {
+            let encoded = string.to_str()?.as_bytes();
+            let len = encoded.len() as u64;
+            if len < 24 {
+                out.push(0x60 | len as u8);
+            } else {
+                Self::write_length_into(out, 3, len);
+            }
+            out.extend_from_slice(encoded);
+        } else if key.is_exact_instance_of::<PyBool>() {
+            out.push(if key.extract::<bool>()? { 0xf5 } else { 0xf4 });
+        } else if let Ok(int) = key.cast::<PyInt>() {
+            if let Ok(value) = int.extract::<u64>() {
+                Self::write_length_into(out, 0, value);
+            } else if let Ok(value) = int.extract::<i64>() {
+                // Negative integers within 64-bit range; encodes -value - 1
+                Self::write_length_into(out, 1, (!value) as u64);
+            } else {
+                return Ok(false);
+            }
+        } else if let Ok(bytes) = key.cast::<PyBytes>() {
+            let encoded = bytes.as_bytes();
+            let len = encoded.len() as u64;
+            if len < 24 {
+                out.push(0x40 | len as u8);
+            } else {
+                Self::write_length_into(out, 2, len);
+            }
+            out.extend_from_slice(encoded);
+        } else if key.is_none() {
+            out.push(0xf6);
+        } else if let Ok(byte_array) = key.cast::<PyByteArray>() {
+            let encoded = byte_array.to_vec();
+            Self::write_length_into(out, 2, encoded.len() as u64);
+            out.extend_from_slice(&encoded);
+        } else if let Ok(float) = key.cast::<PyFloat>() {
+            let value = float.extract::<f64>()?;
+            if value.is_nan() {
+                out.extend_from_slice(&[0xf9, 0x7e, 0x00]);
+            } else if value.is_infinite() {
+                out.extend_from_slice(if value.is_sign_positive() {
+                    &[0xf9, 0x7c, 0x00]
+                } else {
+                    &[0xf9, 0xfc, 0x00]
+                });
+            } else if canonical {
+                // Find the shortest form that does not lose precision with the cast
+                let value_32 = value as f32;
+                if value_32 as f64 == value {
+                    let value_16 = f16::from_f32(value_32);
+                    if value_16.to_f32() == value_32 {
+                        out.push(0xf9);
+                        out.extend_from_slice(&value_16.to_be_bytes());
+                    } else {
+                        out.push(0xfa);
+                        out.extend_from_slice(&value_32.to_be_bytes());
+                    }
+                } else {
+                    out.push(0xfb);
+                    out.extend_from_slice(&value.to_be_bytes());
+                }
+            } else {
+                out.push(0xfb);
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+        } else {
+            return Ok(false);
+        }
+
+        Ok(true)
+    }
+
+    /// Encode ``key`` for use as a canonical sort key, appending the result to ``out``.
+    ///
+    /// Scalar keys are encoded directly without touching the encoder's output buffer or any of
+    /// its state. Other keys fall back to a full, state-isolated encoding run that mirrors the
+    /// previous ``encode_sortable_key``: value sharing is disabled so the throwaway encoding
+    /// does not register keys as shared values, while string referencing and namespacing stay
+    /// enabled. ``encode_to_bytes`` opens a new string namespace (tag 256) for the key, which is
+    /// part of its sort key and must be preserved when string referencing is active.
+    ///
+    /// Returns whether the shallow scalar encoder was used, in which case the appended bytes are
+    /// exactly what the regular encoder would emit for the key.
+    fn append_sort_key(
+        slf: &Bound<'_, Self>,
+        out: &mut Vec<u8>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let canonical = slf.borrow().canonical;
+        if Self::encode_shallow_key(out, canonical, key)? {
+            return Ok(true);
+        }
+
+        let encoded = Self::disable_value_sharing(slf, || Self::encode_to_bytes(slf, key))?;
+        out.extend_from_slice(&encoded);
+        Ok(false)
+    }
+
+    /// Collect the items of a map (or the elements of a set), encode each key for canonical
+    /// sorting and sort the resulting entries natively in Rust.
+    ///
+    /// The ordering mirrors Python's ``sorted(items, key=encode_sortable_item)``: keys are
+    /// ordered by the length of their CBOR encoding first, and lexicographically by the encoded
+    /// bytes when the lengths are equal. The sort is stable, so keys with identical encodings
+    /// keep their original iteration order, matching the behavior of Python's Timsort.
+    fn collect_sorted_entries<'py, I>(
+        slf: &Bound<'py, Self>,
+        items: I,
+    ) -> PyResult<SortEntries<'py>>
+    where
+        I: IntoIterator<Item = PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyAny>>)>>,
+    {
+        let mut iterator = items.into_iter();
+        let size_hint = iterator.size_hint().0;
+        let mut entries: Vec<SortEntry<'py>> = Vec::with_capacity(size_hint);
+        // Scalar keys are typically a handful of bytes, so this covers most collections without
+        // ever reallocating the shared encoding buffer
+        let mut encoded: Vec<u8> = Vec::with_capacity(size_hint * 16);
+
+        for item in iterator.by_ref().enumerate() {
+            let (index, item) = item;
+            let (key, value) = item?;
+            let start = encoded.len();
+            let shallow = Self::append_sort_key(slf, &mut encoded, &key)?;
+            entries.push(SortEntry {
+                key,
+                value,
+                encoded_range: start..encoded.len(),
+                shallow,
+                index,
+            });
+        }
+
+        // The original index is the final tiebreaker, which gives this unstable sort the same
+        // result as Python's stable sorted() even when distinct keys share an encoding
+        entries.sort_unstable_by(|a, b| {
+            let a_bytes = &encoded[a.encoded_range.clone()];
+            let b_bytes = &encoded[b.encoded_range.clone()];
+            a_bytes
+                .len()
+                .cmp(&b_bytes.len())
+                .then_with(|| a_bytes.cmp(b_bytes))
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        Ok(SortEntries { entries, encoded })
+    }
+
+    /// Write the key of a sorted canonical entry to the output stream, reusing the encoding
+    /// already computed for sorting whenever it is guaranteed to be identical.
+    ///
+    /// Reuse is only safe for shallow scalar keys without custom encoders and without string
+    /// referencing: a custom encoder could emit anything, and string referencing may rewrite
+    /// strings and bytes into references (and the throwaway encoding runs in its own namespace).
+    /// Everything else goes through the regular encoder.
+    fn write_cached_key(
+        slf: &Bound<'_, Self>,
+        sorted: &SortEntries<'_>,
+        entry: &SortEntry<'_>,
+    ) -> PyResult<()> {
+        if entry.shallow && slf.borrow().encoders.is_none() && !slf.borrow().string_referencing {
+            let mut this = slf.borrow_mut();
+            let py = slf.py();
+            this.write_internal(py, sorted.encoded_of(entry))
+        } else {
+            Self::encode_value(slf, &entry.key)
         }
     }
 }
@@ -906,21 +1148,44 @@ impl CBOREncoder {
                 }
             }
 
-            let mut iterator = obj.call_method0("items")?.try_iter()?;
             if slf.borrow().canonical {
-                // Reorder keys according to Canonical CBOR specification where they're sorted
-                // by the length of the CBOR encoded value first, and only then by the lexical order
-                let kwargs = PyDict::new(py);
-                kwargs.set_item("key", slf.getattr("encode_sortable_item")?)?;
-                iterator = SORTED_FUNC
-                    .get(py)?
-                    .call((iterator,), Some(&kwargs))?
-                    .try_iter()?;
-            }
-            for item in iterator {
-                let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item?.extract()?;
-                Self::encode_value(slf, &key)?;
-                Self::encode_value(slf, &value)?;
+                // Reorder keys according to the Canonical CBOR specification, where they are
+                // sorted by the length of the CBOR encoded key first, and only then by the
+                // lexical order of the encoded bytes. The sorting is done natively in Rust to
+                // avoid round-tripping every key through Python's sorted()
+                let sorted = if let Ok(dict) = obj.cast::<PyDict>() {
+                    Self::collect_sorted_entries(
+                        slf,
+                        dict.iter().map(|(key, value)| Ok((key, Some(value)))),
+                    )?
+                } else {
+                    let items = obj.call_method0("items")?.try_iter()?;
+                    Self::collect_sorted_entries(
+                        slf,
+                        items.map(|item| {
+                            let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) =
+                                item?.extract()?;
+                            Ok((key, Some(value)))
+                        }),
+                    )?
+                };
+
+                for entry in &sorted.entries {
+                    Self::write_cached_key(slf, &sorted, entry)?;
+                    Self::encode_value(
+                        slf,
+                        entry
+                            .value
+                            .as_ref()
+                            .expect("map entries always carry a value"),
+                    )?;
+                }
+            } else {
+                for item in obj.call_method0("items")?.try_iter()? {
+                    let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item?.extract()?;
+                    Self::encode_value(slf, &key)?;
+                    Self::encode_value(slf, &value)?;
+                }
             }
 
             if indefinite_containers {
@@ -1010,11 +1275,7 @@ impl CBOREncoder {
     fn encode_set(slf: &Bound<'_, Self>, obj: &Bound<'_, PySet>) -> PyResult<()> {
         // Semantic tag 258
         if slf.borrow().canonical {
-            let py = slf.py();
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("key", slf.getattr("encode_sortable_key")?)?;
-            let list = SORTED_FUNC.get(py)?.call((obj,), Some(&kwargs))?;
-            Self::encode_semantic(slf, 258, list.as_any())
+            Self::encode_canonical_set(slf, obj)
         } else {
             let tuple = PyTuple::new(slf.py(), obj)?;
             Self::encode_semantic(slf, 258, tuple.as_any())
@@ -1024,15 +1285,82 @@ impl CBOREncoder {
     fn encode_frozenset(slf: &Bound<'_, Self>, obj: &Bound<'_, PyFrozenSet>) -> PyResult<()> {
         // Semantic tag 258
         if slf.borrow().canonical {
-            let py = slf.py();
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("key", slf.getattr("encode_sortable_key")?)?;
-            let list = SORTED_FUNC.get(py)?.call((obj,), Some(&kwargs))?;
-            Self::encode_semantic(slf, 258, list.as_any())
+            Self::encode_canonical_set(slf, obj)
         } else {
             let tuple = PyTuple::new(slf.py(), obj)?;
             Self::encode_semantic(slf, 258, tuple.as_any())
         }
+    }
+
+    /// Encode a set or frozenset in canonical order (semantic tag 258).
+    ///
+    /// The elements are sorted natively in Rust by their encoded CBOR representation instead of
+    /// round-tripping them through Python's sorted(), then streamed directly into the output as
+    /// the body of tag 258. This produces the exact same bytes as wrapping a sorted list in
+    /// :meth:`encode_semantic` (including the optional string namespace tag, indefinite length
+    /// handling and value sharing bookkeeping) without allocating a throwaway list.
+    fn encode_canonical_set(slf: &Bound<'_, Self>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
+        let sorted =
+            Self::collect_sorted_entries(slf, obj.try_iter()?.map(|element| Ok((element?, None))))?;
+
+        // Replicate encode_semantic(slf, 258, ...): open a fresh string reference namespace
+        // when string referencing is enabled
+        let old_string_referencing = slf.borrow().string_referencing;
+        let mut outer_references = if slf.borrow().string_referencing {
+            let mut this = slf.borrow_mut();
+            this.string_referencing = true;
+            Some((
+                take(&mut this.string_references),
+                take(&mut this.bytes_references),
+            ))
+        } else {
+            None
+        };
+
+        let result = (|| {
+            slf.borrow_mut().encode_length(slf.py(), 6, Some(258))?;
+
+            // In the previous implementation the sorted list was a fresh container, which
+            // opens a new string reference namespace (tag 256) when string namespacing is
+            // active. Emit that tag here, then mirror the value sharing handling of
+            // encode_container with namespacing disabled so it is not emitted twice
+            if slf.borrow().string_namespacing {
+                slf.borrow_mut().encode_length(slf.py(), 6, Some(256))?;
+            }
+
+            Self::disable_string_namespacing(slf, || {
+                Self::encode_shared(slf, obj, || {
+                    let indefinite_containers = slf.borrow().indefinite_containers;
+                    slf.borrow_mut().encode_length(
+                        slf.py(),
+                        4,
+                        if !indefinite_containers {
+                            Some(sorted.entries.len() as u64)
+                        } else {
+                            None
+                        },
+                    )?;
+
+                    for entry in &sorted.entries {
+                        Self::write_cached_key(slf, &sorted, entry)?;
+                    }
+
+                    if indefinite_containers {
+                        Self::encode_break(slf)?;
+                    }
+                    Ok(())
+                })
+            })
+        })();
+
+        let mut this = slf.borrow_mut();
+        this.string_referencing = old_string_referencing;
+        if let Some((strings, bytes)) = outer_references.take() {
+            this.string_references = strings;
+            this.bytes_references = bytes;
+        }
+        drop(this);
+        result
     }
 
     //

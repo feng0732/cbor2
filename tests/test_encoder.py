@@ -738,6 +738,36 @@ def test_canonical_set(frozen: bool) -> None:
     assert serialized == unhexlify("d9010284616161786179626161")
 
 
+def test_canonical_set_string_referencing() -> None:
+    # The set body must open its own string reference namespace (tag 256) just like a regular
+    # container, and the elements must still be emitted in canonical order
+    serialized = dumps({"y", "x", "aa", "a"}, canonical=True, string_referencing=True)
+    assert serialized == unhexlify("d90102d9010084616161786179626161")
+
+
+@pytest.mark.parametrize(
+    "frozen",
+    [
+        pytest.param(False, id="set"),
+        pytest.param(True, id="frozenset"),
+    ],
+)
+def test_canonical_set_custom_encoders(frozen: bool) -> None:
+    # Elements handled by custom encoders must be sorted by the bytes those encoders produce
+    class Custom:
+        pass
+
+    def encode_custom(encoder: CBOREncoder, value: object) -> None:
+        encoder.write(unhexlify("6161"))  # text string "a"
+
+    value: Set[object] = {Custom(), "b"}
+    if frozen:
+        value = frozenset(value)
+
+    serialized = dumps(value, canonical=True, encoders={Custom: encode_custom})
+    assert serialized == unhexlify("d901028261616162")
+
+
 @pytest.mark.parametrize(
     "value, expected",
     [

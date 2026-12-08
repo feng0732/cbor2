@@ -154,8 +154,10 @@ mod _cbor2 {
     /// :param data:
     ///     the bytestring (or any object implementing the buffer protocol) to deserialize
     ///
-    ///     .. note:: Types other than :class:`bytes` will be converted to :class:`bytes`, involving
-    ///               memory copying.
+    ///     .. note:: Contiguous bytes-like objects (e.g. :class:`bytearray`, :class:`memoryview`
+    ///               or :class:`mmap.mmap`) are decoded in place without being copied. A
+    ///               non-contiguous buffer is copied into a :class:`bytes` object, as are objects
+    ///               that do not expose the buffer protocol.
     /// :param tag_hook:
     ///     callable that takes 2 arguments: the decoder instance, and the :class:`.CBORTag`
     ///     to be decoded. This callback is invoked for any tags for which there is no
@@ -218,23 +220,35 @@ mod _cbor2 {
         strict_hashable_types: bool,
         immutable: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let bytes = if let Ok(bytes) = data.cast::<PyBytes>() {
-            bytes.clone()
+        let mut buffer: Option<Bound<PyBytes>> = None;
+        let mut borrowed_input: Option<PyBuffer<u8>> = None;
+        if let Ok(bytes) = data.cast::<PyBytes>() {
+            buffer = Some(bytes.clone());
         } else if let Ok(pybuf) = PyBuffer::<u8>::get(data) {
-            PyBytes::new_with(py, pybuf.item_count(), |target| {
-                pybuf.copy_to_slice(py, target)
-            })?
+            if pybuf.is_c_contiguous() {
+                // Borrow the exporter's memory and decode it in place instead of copying the
+                // whole input into a new bytes object. The buffer is released when the decoder
+                // is dropped.
+                borrowed_input = Some(pybuf);
+            } else {
+                // A non-contiguous buffer cannot be viewed as one byte slice, so fall back to
+                // copying the data into a contiguous bytes object
+                buffer = Some(PyBytes::new_with(py, pybuf.item_count(), |target| {
+                    pybuf.copy_to_slice(py, target)
+                })?);
+            }
         } else {
             return Err(PyTypeError::new_err(format!(
                 "a bytes-like object is required, not '{}'",
                 data.get_type().qualname()?
             )));
-        };
+        }
 
         let mut decoder = CBORDecoder::new_internal(
             py,
             None,
-            Some(bytes),
+            buffer,
+            borrowed_input,
             tag_hook,
             object_hook,
             semantic_decoders,

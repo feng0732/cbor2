@@ -12,10 +12,12 @@ use crate::types::{
 };
 use crate::utils::{PyImportable, create_exc_from, raise_exc_from};
 use half::f16;
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyException, PyLookupError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 #[cfg(Py_3_15)]
 use pyo3::types::PyFrozenDict;
+use pyo3::types::bytes::PyBytesWriter;
 use pyo3::types::{
     PyBytes, PyCFunction, PyComplex, PyDict, PyFrozenSet, PyInt, PyList, PyListMethods, PyMapping,
     PySet, PyString, PyTuple,
@@ -28,6 +30,21 @@ use std::mem::{replace, take};
 const IMMUTABLE_ATTR: &str = "_cbor2_immutable";
 const NAME_ATTR: &str = "_cbor2_name";
 const SEEK_CUR: u8 = 1;
+
+/// View a borrowed, contiguous input buffer as a slice of read-only cells.
+///
+/// Only contiguous buffers are ever borrowed, so the slice is always available. The
+/// :class:`PyBuffer` keeps the exporter's memory locked for the lifetime of the decoder (a
+/// resize of a backing :class:`bytearray` raises :class:`BufferError` instead of freeing the
+/// memory), and every byte access goes through :meth:`ReadOnlyCell.get`, so the view remains
+/// sound even for writable exporters such as :class:`bytearray`.
+#[allow(deprecated)]
+fn buffer_cells<'a>(
+    buffer: &'a PyBuffer<u8>,
+    py: Python<'a>,
+) -> &'a [pyo3::buffer::ReadOnlyCell<u8>] {
+    buffer.as_slice(py).expect("input buffer is contiguous")
+}
 
 static DATE_FROMISOFORMAT: PyImportable = PyImportable::new("datetime", "date.fromisoformat");
 static DATE_FROMORDINAL: PyImportable = PyImportable::new("datetime", "date.fromordinal");
@@ -245,6 +262,12 @@ pub struct CBORDecoder {
     strict_hashable_types: bool,
 
     read_method: Option<Py<PyAny>>,
+    /// Borrowed, non-:class:`bytes` bytes-like input (e.g. :class:`bytearray`,
+    /// :class:`memoryview` or :class:`mmap.mmap`), decoded in place without copying.
+    /// When this is :data:`None`, in-memory :class:`bytes` input and data read from ``fp`` are
+    /// both served from :attr:`buffer`, keeping that hot path free of any extra branching.
+    borrowed_input: Option<PyBuffer<u8>>,
+    /// In-memory :class:`bytes` input, or leftover bytes read in bulk from ``fp``.
     buffer: Option<Py<PyBytes>>,
     read_position: usize,
     available_bytes: usize,
@@ -252,10 +275,11 @@ pub struct CBORDecoder {
 }
 
 impl CBORDecoder {
-    pub fn new_internal(
+    pub(crate) fn new_internal(
         py: Python<'_>,
         fp: Option<&Bound<'_, PyAny>>,
         buffer: Option<Bound<PyBytes>>,
+        borrowed_input: Option<PyBuffer<u8>>,
         tag_hook: Option<&Bound<'_, PyAny>>,
         object_hook: Option<&Bound<'_, PyAny>>,
         semantic_decoders: Option<&Bound<'_, PyMapping>>,
@@ -269,7 +293,9 @@ impl CBORDecoder {
         let available_bytes = if let Some(buffer) = buffer.as_ref() {
             buffer.len()?
         } else {
-            0
+            borrowed_input
+                .as_ref()
+                .map_or(0, |input| input.item_count())
         };
         let bound_str_errors = PyString::new(py, str_errors);
         let mut this = Self {
@@ -284,6 +310,7 @@ impl CBORDecoder {
             strict_hashable_types,
             semantic_decoders: semantic_decoders.map(|d| d.clone().unbind()),
             read_method: None,
+            borrowed_input,
             buffer: buffer.map(Bound::unbind),
             read_position: 0,
             available_bytes,
@@ -326,7 +353,44 @@ impl CBORDecoder {
         )))
     }
 
+    fn premature_eof(&self, minimum_amount: usize, num_read_bytes: usize) -> PyErr {
+        CBORDecodeEOF::new_err(format!(
+            "premature end of stream (expected to read at least {minimum_amount} \
+                 bytes, got {num_read_bytes} instead)"
+        ))
+    }
+
+    /// Raise the same end-of-stream error that the stream-based path produces when the
+    /// remainder of an in-memory input runs out.
+    ///
+    /// The in-memory input is treated like a single bulk read whose unread tail holds
+    /// ``available_bytes`` bytes: a request for ``amount`` bytes can only be satisfied by
+    /// fetching the shortfall elsewhere, and that fetch yields nothing, so the message reports
+    /// the shortfall as the expected count and zero bytes read. This keeps the error text and
+    /// the position at which it is raised identical to the previous copy-then-decode behavior.
+    fn in_memory_eof(&self, amount: usize) -> PyErr {
+        self.premature_eof(amount.saturating_sub(self.available_bytes), 0)
+    }
+
     fn read_exact<const N: usize>(&mut self, py: Python<'_>) -> PyResult<[u8; N]> {
+        if let Some(borrowed) = self.borrowed_input.as_ref() {
+            // Read directly from the borrowed in-memory input instead of copying it first
+            if self.available_bytes < N {
+                return Err(self.in_memory_eof(N));
+            }
+            let position = self.read_position;
+            self.read_position = position + N;
+            self.available_bytes -= N;
+            let mut array = [0u8; N];
+            for (target, cell) in array
+                .iter_mut()
+                .zip(&buffer_cells(borrowed, py)[position..position + N])
+            {
+                *target = cell.get();
+            }
+            return Ok(array);
+        }
+
         if self.available_bytes == 0 {
             // No buffer
             let (new_bytes, amount_read) = self.read_from_fp(py, N)?;
@@ -458,9 +522,7 @@ impl CBORDecoder {
                                         "chunk too long in an indefinite bytestring chunk: {length}"
                                     )));
                                 }
-                                let length = length as usize;
-                                let chunk = self.read(py, length)?;
-                                writer.write_all(&chunk)?;
+                                self.write_next_bytes(py, writer, length as usize)?;
                             }
                             (7, 31) => break Ok(()), // break marker
                             _ => {
@@ -473,6 +535,14 @@ impl CBORDecoder {
                     }
                 })?;
                 Ok(Value(bytes.into_any()))
+            }
+            Some(length) if self.borrowed_input.is_some() => {
+                // Borrowed in-memory input: build the result directly from its backing memory,
+                // with no intermediate buffer
+                Ok(StringValue(
+                    self.read_bytes(py, length)?.into_bound(py).into_any(),
+                    length,
+                ))
             }
             Some(length) if length <= 65536 => {
                 let bytes = self.read(py, length)?;
@@ -543,6 +613,20 @@ impl CBORDecoder {
                         }
                     }
                 }
+            }
+            Some(length) if self.borrowed_input.is_some() => {
+                // Borrowed in-memory input: assemble the string's bytes directly into a bytes
+                // object without intermediate buffers, then decode it in one pass (which keeps
+                // multi-byte characters straddling a chunk boundary intact)
+                let bytes = self.read_bytes(py, length)?.into_bound(py);
+                let decoded_string: Bound<'_, PyAny> = match self.str_errors.as_ref() {
+                    None => PyString::from_bytes(py, bytes.as_bytes())?.into_any(),
+                    Some(str_errors) => bytes.call_method1(
+                        intern!(py, "decode"),
+                        (intern!(py, "utf-8"), str_errors.bind(py)),
+                    )?,
+                };
+                Ok(StringValue(decoded_string, length))
             }
             Some(length) if length <= 65536 => {
                 let bytes = self.read(py, length)?;
@@ -1498,6 +1582,71 @@ impl CBORDecoder {
             false,
         ))
     }
+
+    /// Read ``length`` bytes as a Python :class:`bytes` object.
+    ///
+    /// For borrowed in-memory input the bytes are copied straight into the result object in one
+    /// step, skipping the intermediate :class:`Vec` that :meth:`read` would allocate. The
+    /// claimed length is still untrusted: it is validated against the bytes actually available.
+    fn read_bytes(&mut self, py: Python<'_>, length: usize) -> PyResult<Py<PyBytes>> {
+        if let Some(borrowed) = self.borrowed_input.take() {
+            if self.available_bytes < length {
+                // Restore the borrowed buffer before reporting the short read, so the decoder
+                // stays usable (and releases the buffer on drop) after the error
+                self.borrowed_input = Some(borrowed);
+                return Err(self.in_memory_eof(length));
+            }
+            let start = self.read_position;
+            // Copy straight into the result object; PyBuffer is not Clone, so it is moved out
+            // for the duration of the closure and restored afterwards
+            let result = PyBytes::new_with(py, length, |target| {
+                for (target, cell) in target
+                    .iter_mut()
+                    .zip(&buffer_cells(&borrowed, py)[start..start + length])
+                {
+                    *target = cell.get();
+                }
+                Ok(())
+            });
+            self.borrowed_input = Some(borrowed);
+            let bytes = result?;
+            self.read_position = start + length;
+            self.available_bytes -= length;
+            Ok(bytes.unbind())
+        } else {
+            Ok(PyBytes::new(py, &self.read(py, length)?).unbind())
+        }
+    }
+
+    /// Append ``length`` bytes from the input to ``writer``.
+    ///
+    /// Borrowed in-memory input is copied directly from its backing storage, while the
+    /// :class:`bytes` and stream paths keep using their chunked :meth:`read` logic.
+    fn write_next_bytes(
+        &mut self,
+        py: Python<'_>,
+        writer: &mut PyBytesWriter<'_>,
+        length: usize,
+    ) -> PyResult<()> {
+        if let Some(borrowed) = self.borrowed_input.as_ref() {
+            if self.available_bytes < length {
+                return Err(self.in_memory_eof(length));
+            }
+            let start = self.read_position;
+            let chunk: Vec<u8> = buffer_cells(borrowed, py)[start..start + length]
+                .iter()
+                .map(|cell| cell.get())
+                .collect();
+            writer.write_bytes(&chunk)?;
+            self.read_position = start + length;
+            self.available_bytes -= length;
+            Ok(())
+        } else {
+            let chunk = self.read(py, length)?;
+            writer.write_bytes(&chunk)?;
+            Ok(())
+        }
+    }
 }
 
 #[pymethods]
@@ -1533,6 +1682,7 @@ impl CBORDecoder {
             py,
             Some(fp),
             None,
+            None,
             tag_hook,
             object_hook,
             semantic_decoders,
@@ -1563,6 +1713,7 @@ impl CBORDecoder {
             self.available_bytes = 0;
             self.read_position = 0;
             self.buffer = None;
+            self.borrowed_input = None;
             Ok(())
         } else {
             raise_exc_from(
@@ -1652,6 +1803,21 @@ impl CBORDecoder {
     fn read(&mut self, py: Python<'_>, amount: usize) -> PyResult<Vec<u8>> {
         if amount == 0 {
             return Ok(Vec::default());
+        }
+
+        if let Some(borrowed) = self.borrowed_input.as_ref() {
+            // Read directly from the borrowed in-memory input; only the requested chunk is copied
+            if self.available_bytes < amount {
+                return Err(self.in_memory_eof(amount));
+            }
+            let start = self.read_position;
+            let vec: Vec<u8> = buffer_cells(borrowed, py)[start..start + amount]
+                .iter()
+                .map(|cell| cell.get())
+                .collect();
+            self.read_position = start + amount;
+            self.available_bytes -= amount;
+            return Ok(vec);
         }
 
         if self.available_bytes == 0 {

@@ -1,0 +1,6 @@
+#!/srv/fb2/feng0732/0586-cbor2-2-7fbaa5c5/.venv/bin/python
+import sys
+from cbor2.tool import main
+if __name__ == '__main__':
+    sys.argv[0] = sys.argv[0].removesuffix('.exe')
+    sys.exit(main())

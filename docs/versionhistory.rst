@@ -7,6 +7,9 @@ This library adheres to `Semantic Versioning 2.0 <http://semver.org/>`_.
 
 **UNRELEASED**
 
+- Decode contiguous bytes-like inputs to :func:`~cbor2.loads` (e.g. :class:`bytearray`,
+  :class:`memoryview` or :class:`mmap.mmap`) in place instead of first copying the whole input
+  into a :class:`bytes` object, so peak memory no longer approaches twice the input size
 - Fixed the decoder accepting a non-integer numerator or denominator in a rational number (tag 30)
   (`#379 <https://github.com/agronholm/cbor2/pull/379>`_; PR by @amirulian)
 

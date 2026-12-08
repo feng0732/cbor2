@@ -4,6 +4,7 @@ import math
 import platform
 import re
 import struct
+import subprocess
 import sys
 from binascii import unhexlify
 from collections.abc import Callable, Mapping
@@ -1802,6 +1803,51 @@ def test_override_semantic_decoder() -> None:
 def test_loads_buffer_input(input_type: type) -> None:
     payload = unhexlify("82010a")
     assert loads(input_type(payload)) == [1, 10]
+
+
+def test_loads_mmap_input() -> None:
+    import mmap
+
+    payload = dumps([1, "text", b"bytes", {"key": [True, None]}])
+    mapped = mmap.mmap(-1, len(payload))
+    try:
+        mapped.write(payload)
+        mapped.seek(0)
+        assert loads(mapped) == loads(payload)
+    finally:
+        mapped.close()
+
+
+def test_loads_writable_input_is_not_copied() -> None:
+    # A writable bytes-like input is decoded in place, so decoding it must not allocate a
+    # second input-sized copy: the peak RSS added by loads() stays within 15% of the result
+    # size (the result itself). Measured in a subprocess so ru_maxrss reflects only this decode.
+    n = 32 * 1024 * 1024
+    code = f"""
+import resource
+from cbor2 import loads
+n = {n}
+payload = b"\\x5a" + n.to_bytes(4, "big") + b"x" * n
+data = bytearray(payload)
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+result = loads(data)
+peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
+assert len(result) == n
+print(peak * 1024 / n)
+"""
+    completed = subprocess.run(
+        (sys.executable, "-I", "-c", code), capture_output=True, text=True, check=True
+    )
+    assert float(completed.stdout.strip()) <= 1.15
+
+
+def test_loads_non_contiguous_buffer() -> None:
+    payload = dumps([1, 10])
+    padded = bytearray(len(payload) * 2)
+    padded[::2] = payload
+    view = memoryview(padded)[::2]
+    assert not view.c_contiguous
+    assert loads(view) == [1, 10]
 
 
 @pytest.mark.parametrize(

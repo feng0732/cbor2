@@ -169,6 +169,88 @@ class TestStrErrorsAttribute:
         assert result[65537:] == "b" * 65536
 
 
+def _indefinite_chunks(major: int, chunks: list[bytes]) -> bytes:
+    """Build an indefinite-length CBOR byte/text string from raw chunks."""
+    prefix = 0x5F if major == 2 else 0x7F
+    out = bytearray([prefix])
+    for chunk in chunks:
+        length = len(chunk)
+        if length < 24:
+            out.append((0x40 if major == 2 else 0x60) + length)
+        elif length <= 0xFF:
+            out += bytes([0x58 if major == 2 else 0x78, length])
+        elif length <= 0xFFFF:
+            out += bytes([0x59 if major == 2 else 0x79]) + struct.pack(">H", length)
+        else:
+            out += bytes([0x5A if major == 2 else 0x7A]) + struct.pack(">I", length)
+        out += chunk
+    out.append(0xFF)
+    return bytes(out)
+
+
+@pytest.mark.parametrize("major", [2, 3], ids=["bytes", "text"])
+def test_large_indefinite_string_many_small_chunks(major: int) -> None:
+    """
+    Regression test for quadratic concatenation of indefinite string chunks.
+
+    A multi-megabyte indefinite string split into 1 KiB chunks must decode to
+    the exact concatenation of the chunk payloads.
+    """
+    chunk_size = 1024
+    num_chunks = 2048  # 2 MiB total
+    chunk = bytes((i % 26) + 0x61 for i in range(chunk_size))
+    chunks = [chunk] * num_chunks
+    payload = _indefinite_chunks(major, chunks)
+    result = loads(payload)
+    expected = chunk * num_chunks
+    if major == 3:
+        expected = expected.decode("ascii")
+    assert result == expected
+
+
+def test_large_indefinite_text_split_utf8_across_chunks() -> None:
+    """Multibyte characters split across 1 KiB chunk boundaries decode whole."""
+    unit = ("a" * 900 + "€" + "水" + "b" * 900).encode("utf-8")
+    # Split the repeated stream at 1024-byte boundaries so that multibyte
+    # sequences regularly straddle chunk borders.
+    stream = unit * 8
+    chunks = [stream[i : i + 1024] for i in range(0, len(stream), 1024)]
+    payload = _indefinite_chunks(3, chunks)
+    result = loads(payload)
+    assert result == stream.decode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "mode", ["replace", "ignore", "backslashreplace", "surrogateescape"]
+)
+def test_indefinite_text_str_errors_long_chunks(mode: str) -> None:
+    """Error handlers apply to long indefinite text strings as well."""
+    # 70000 'a' bytes, a lone invalid byte, then 70000 'b' bytes, split into
+    # 1 KiB chunks.
+    body = b"a" * 70000 + b"\xff" + b"b" * 70000
+    chunks = [body[i : i + 1024] for i in range(0, len(body), 1024)]
+    result = loads(_indefinite_chunks(3, chunks), str_errors=mode)
+    assert result == body.decode("utf-8", mode)
+
+
+def test_indefinite_text_strict_invalid_long_chunks() -> None:
+    body = b"a" * 70000 + b"\xff" + b"b" * 70000
+    chunks = [body[i : i + 1024] for i in range(0, len(body), 1024)]
+    with pytest.raises(CBORDecodeError, match="error decoding text string") as exc:
+        loads(_indefinite_chunks(3, chunks))
+    assert isinstance(exc.value.__cause__, UnicodeDecodeError)
+
+
+def test_huge_declared_length_short_body_does_not_allocate() -> None:
+    """
+    A huge definite length declaration followed by only a few bytes must fail
+    with CBORDecodeEOF without allocating for the declared length.
+    """
+    payload = b"\x5b" + struct.pack(">Q", 1 << 40) + b"\x00" * 16
+    with pytest.raises(CBORDecodeEOF, match="premature end of stream"):
+        loads(payload)
+
+
 def test_allow_indefinite() -> None:
     decoder = CBORDecoder(BytesIO(unhexlify("7f6177ff")), allow_indefinite=False)
     assert not decoder.allow_indefinite

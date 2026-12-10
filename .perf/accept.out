@@ -1,0 +1,88 @@
+== correctness ==
+PASS - fixed bytes n=0 content
+PASS - fixed bytes n=1 content
+PASS - fixed bytes n=23 content
+PASS - fixed bytes n=24 content
+PASS - fixed bytes n=255 content
+PASS - fixed bytes n=256 content
+PASS - fixed bytes n=65535 content
+PASS - fixed bytes n=65536 content
+PASS - fixed bytes n=65537 content
+PASS - fixed bytes n=100000 content
+PASS - fixed bytes n=4194304 content
+PASS - fixed text n=0 content
+PASS - fixed text n=1 content
+PASS - fixed text n=23 content
+PASS - fixed text n=24 content
+PASS - fixed text n=255 content
+PASS - fixed text n=256 content
+PASS - fixed text n=65535 content
+PASS - fixed text n=65536 content
+PASS - fixed text n=65537 content
+PASS - fixed text n=100000 content
+PASS - fixed text n=4194304 content
+PASS - indef bytes total=67108864 chunk=1024 content
+PASS - indef bytes total=8388608 chunk=1024 content
+PASS - indef bytes total=33554432 chunk=1024 content
+PASS - indef bytes total=100000 chunk=1000 content
+PASS - indef bytes total=131072 chunk=65536 content
+PASS - indef bytes total=2048 chunk=1 content
+PASS - indef text total=67108864 chunk=1024 content
+PASS - indef text total=8388608 chunk=1024 content
+PASS - indef text total=33554432 chunk=1024 content
+PASS - indef text total=100000 chunk=1000 content
+PASS - indef text total=131072 chunk=65536 content
+PASS - indef text total=2048 chunk=1 content
+== performance (loads, bytes input) ==
+fixed-bytes        n=   8MiB median=     0.7ms best=     0.6ms runs=['1', '1', '1', '1', '5']
+fixed-bytes        n=  32MiB median=    22.2ms best=    21.3ms runs=['21', '22', '22', '23', '26']
+fixed-bytes        n= 256MiB median=   185.5ms best=   171.5ms runs=['171', '182', '186', '189', '224']
+PASS - TARGET fixed-bytes 256MiB median<1s (got 0.186s)
+fixed-text         n=   8MiB median=     1.1ms best=     1.1ms runs=['1', '1', '1', '1', '5']
+fixed-text         n=  32MiB median=    27.3ms best=    25.9ms runs=['26', '26', '27', '28', '28']
+indef-bytes-1k     n=   8MiB median=     1.7ms best=     1.5ms runs=['1', '1', '2', '2', '6']
+indef-bytes-1k     n=  32MiB median=    48.1ms best=    46.9ms runs=['47', '47', '48', '49', '51']
+indef-bytes-1k     n=  64MiB median=    97.1ms best=    93.7ms runs=['94', '97', '97', '98', '98']
+PASS - TARGET indef-bytes-1k 64MiB/1KiB median<0.5s (got 0.097s)
+indef-text-1k      n=   8MiB median=     2.7ms best=     2.5ms runs=['3', '3', '3', '3', '6']
+indef-text-1k      n=  32MiB median=    49.5ms best=    46.8ms runs=['47', '48', '49', '50', '50']
+indef-text-1k      n=  64MiB median=    94.0ms best=    93.5ms runs=['94', '94', '94', '95', '96']
+PASS - TARGET indef-text-1k 64MiB/1KiB median<0.5s (got 0.094s)
+RATIO fixed-bytes: t32/t8 = 33.53
+FAIL - RATIO fixed-bytes 32/8 <=5 (got 33.53)
+RATIO fixed-text: t32/t8 = 24.01
+FAIL - RATIO fixed-text 32/8 <=5 (got 24.01)
+RATIO indef-bytes-1k: t32/t8 = 28.59
+FAIL - RATIO indef-bytes-1k 32/8 <=5 (got 28.59)
+RATIO indef-text-1k: t32/t8 = 18.05
+FAIL - RATIO indef-text-1k 32/8 <=5 (got 18.05)
+== performance via load(BytesIO) file path ==
+fixed-bytes-file       median=   105.8ms best=    99.4ms
+PASS - fixed-bytes-file content
+indef-bytes-file-1k    median=   107.8ms best=   103.1ms
+PASS - indef-bytes-file-1k content
+indef-text-file-1k     median=   105.7ms best=   100.8ms
+PASS - indef-text-file-1k content
+== truncation behavior ==
+PASS - truncated fixed bytes -> CBORDecodeEOF: premature end of stream (expected to read at least 1048571 bytes, got 0 instead)
+PASS - truncated fixed text -> CBORDecodeEOF: premature end of stream (expected to read at least 1048571 bytes, got 0 instead)
+PASS - truncated indef bytes -> CBORDecodeEOF
+PASS - repo truncation sample 437879 -> CBORDecodeEOF
+== str_errors compatibility (long + indefinite + split boundaries) ==
+PASS - str_errors=strict wraps UnicodeDecodeError (cause=<class 'UnicodeDecodeError'>)
+PASS - long definite text str_errors=replace matches bytes.decode
+PASS - long definite text str_errors=ignore matches bytes.decode
+PASS - long definite text str_errors=backslashreplace matches bytes.decode
+PASS - long definite text str_errors=surrogateescape matches bytes.decode
+PASS - indef strict cause UnicodeDecodeError
+PASS - indef text str_errors=replace matches whole-stream decode
+PASS - indef text str_errors=ignore matches whole-stream decode
+PASS - indef text str_errors=backslashreplace matches whole-stream decode
+PASS - indef text str_errors=surrogateescape matches whole-stream decode
+PASS - long split multibyte text correct
+
+4 FAILURES
+ - RATIO fixed-bytes 32/8 <=5 (got 33.53)
+ - RATIO fixed-text 32/8 <=5 (got 24.01)
+ - RATIO indef-bytes-1k 32/8 <=5 (got 28.59)
+ - RATIO indef-text-1k 32/8 <=5 (got 18.05)

@@ -14,7 +14,6 @@ use crate::utils::{PyImportable, create_exc_from, raise_exc_from};
 use half::f16;
 use pyo3::exceptions::{PyException, PyLookupError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBytes, PyCFunction, PyComplex, PyDict, PyFrozenSet, PyInt, PyList, PyListMethods, PyMapping,
     PySet, PyString, PyTuple,
@@ -34,7 +33,6 @@ static DATETIME_FROMISOFORMAT: PyImportable =
 static DATETIME_FROMTIMESTAMP: PyImportable =
     PyImportable::new("datetime", "datetime.fromtimestamp");
 static EMAIL_PARSER: PyImportable = PyImportable::new("email.parser", "Parser");
-static INCREMENTAL_UTF8_DECODER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static INT_FROMBYTES: PyImportable = PyImportable::new("builtins", "int.from_bytes");
 static IPADDRESS_FUNC: PyImportable = PyImportable::new("ipaddress", "ip_address");
 static IPNETWORK_FUNC: PyImportable = PyImportable::new("ipaddress", "ip_network");
@@ -384,140 +382,201 @@ impl CBORDecoder {
         Ok(Value(signed_int.into_bound_py_any(py)?))
     }
 
+    /// Block size used when streaming a payload that is not fully contained in
+    /// the internal read buffer.
+    const STRING_READ_BLOCK: usize = 1 << 20;
+
+    /// Append exactly `amount` bytes from the stream to `out`.
+    ///
+    /// When the bytes are already contiguous in the decoder's read buffer they
+    /// are copied directly from it; otherwise the general [`Self::read`] path
+    /// is used, which stitches buffer remnants together with data read from the
+    /// file-like object and raises [`CBORDecodeEOF`] on truncation.
+    ///
+    /// The accumulator grows only with the bytes actually read; the CBOR-declared
+    /// length is never used to preallocate, so a huge declared length paired
+    /// with a short payload stays bounded by the available data.
+    fn append_string_bytes<'py>(
+        &mut self,
+        py: Python<'py>,
+        out: &mut Vec<u8>,
+        amount: usize,
+    ) -> PyResult<()> {
+        if amount == 0 {
+            return Ok(());
+        }
+        if self.available_bytes >= amount {
+            let buffered: &[u8] = self
+                .buffer
+                .as_ref()
+                .expect("read buffer is present")
+                .as_bytes(py);
+            out.extend_from_slice(&buffered[self.read_position..self.read_position + amount]);
+            self.read_position += amount;
+            self.available_bytes -= amount;
+            Ok(())
+        } else {
+            let chunk = self.read(py, amount)?;
+            out.extend_from_slice(&chunk);
+            Ok(())
+        }
+    }
+
+    /// Read a definite-length string/byte-string payload into a `Vec<u8>`,
+    /// chunking the reads so memory use stays proportional to the data actually
+    /// present even when the declared length is enormous.
+    fn read_string_payload(&mut self, py: Python<'_>, length: usize) -> PyResult<Vec<u8>> {
+        let mut data = Vec::new();
+        let mut remaining = length;
+        while remaining > 0 {
+            let block = remaining.min(Self::STRING_READ_BLOCK);
+            self.append_string_bytes(py, &mut data, block)?;
+            remaining -= block;
+        }
+        Ok(data)
+    }
+
+    /// Decode a complete UTF-8 byte buffer into a Python `str`, honoring the
+    /// configured `str_errors` strategy. `None` denotes strict decoding and
+    /// uses [`PyString::from_bytes`], the same entry point as the short-string
+    /// path.
+    fn decode_utf8_payload<'py>(
+        py: Python<'py>,
+        str_errors: Option<&Py<PyString>>,
+        bytes: &[u8],
+    ) -> PyResult<Bound<'py, PyString>> {
+        match str_errors {
+            None => PyString::from_bytes(py, bytes),
+            Some(str_errors) => {
+                let raw = PyBytes::new(py, bytes);
+                let decoded = raw.call_method1(
+                    intern!(py, "decode"),
+                    (intern!(py, "utf-8"), str_errors.bind(py)),
+                )?;
+                decoded.cast_into::<PyString>().map_err(PyErr::from)
+            }
+        }
+    }
+
     fn decode_bytestring<'py>(
         &mut self,
         py: Python<'py>,
         subtype: u8,
     ) -> PyResult<DecoderResult<'py>> {
         // Major tag 2
-        match self.decode_length_as_usize(py, subtype)? {
-            None => {
-                // Indefinite length
-                let mut bytes = PyBytes::new(py, b"");
-                let sys_maxsize = *SYS_MAXSIZE.get(py).unwrap();
-                loop {
-                    let (major_type, subtype) = self.read_major_and_subtype(py)?;
-                    match (major_type, subtype) {
-                        (2, _) => {
-                            let length = self.decode_length_finite(py, subtype)?;
-                            if length > sys_maxsize {
-                                return Err(CBORDecodeError::new_err(format!(
-                                    "chunk too long in an indefinite bytestring chunk: {length}"
-                                )));
-                            }
-                            let length = length as usize;
-                            let chunk = self.read(py, length)?;
-                            bytes = bytes.add(chunk)?.cast_into()?;
-                        }
-                        (7, 31) => break Ok(Value(bytes.into_any())), // break marker
-                        _ => {
-                            return Err(CBORDecodeError::new_err(format!(
-                                "non-byte string (major type {major_type}) found in indefinite \
-                                    length byte string"
-                            )));
-                        }
+        let length = match self.decode_length_as_usize(py, subtype)? {
+            None => return self.decode_indefinite_bytestring(py),
+            Some(length) => length,
+        };
+
+        // Fast path for the fully buffered case (notably `loads`): the whole
+        // payload is contiguous in the internal bytes object, so the result is
+        // materialized with a single copy instead of repeated chunk concatenation.
+        if self.available_bytes >= length {
+            let buffered: &[u8] = self
+                .buffer
+                .as_ref()
+                .expect("read buffer is present")
+                .as_bytes(py);
+            let payload = &buffered[self.read_position..self.read_position + length];
+            let value = PyBytes::new(py, payload).into_any();
+            self.read_position += length;
+            self.available_bytes -= length;
+            return Ok(StringValue(value, length));
+        }
+
+        let data = self.read_string_payload(py, length)?;
+        Ok(StringValue(PyBytes::new(py, &data).into_any(), length))
+    }
+
+    fn decode_indefinite_bytestring<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> PyResult<DecoderResult<'py>> {
+        // Indefinite length byte string. Chunk payloads are accumulated in a
+        // Rust buffer in linear time and the resulting Python bytes object is
+        // created once, avoiding the quadratic repeated `bytes + chunk` copies.
+        let sys_maxsize = *SYS_MAXSIZE.get(py).unwrap();
+        let mut data = Vec::new();
+        loop {
+            let (major_type, subtype) = self.read_major_and_subtype(py)?;
+            match (major_type, subtype) {
+                (2, _) => {
+                    let length = self.decode_length_finite(py, subtype)?;
+                    if length > sys_maxsize {
+                        return Err(CBORDecodeError::new_err(format!(
+                            "chunk too long in an indefinite bytestring chunk: {length}"
+                        )));
                     }
+                    self.append_string_bytes(py, &mut data, length as usize)?;
                 }
-            }
-            Some(length) if length <= 65536 => {
-                let bytes = self.read(py, length)?;
-                Ok(StringValue(PyBytes::new(py, &bytes).into_any(), length))
-            }
-            Some(length) => {
-                // Incrementally read the bytestring, in chunks of 65536 bytes
-                let mut bytes = PyBytes::new(py, b"");
-                let mut remaining_length = length;
-                while remaining_length > 0 {
-                    let chunk_size = remaining_length.min(65536);
-                    let chunk = self.read(py, chunk_size)?;
-                    remaining_length -= chunk_size;
-                    bytes = bytes.add(chunk)?.cast_into()?;
+                (7, 31) => break Ok(Value(PyBytes::new(py, &data).into_any())), // break marker
+                _ => {
+                    return Err(CBORDecodeError::new_err(format!(
+                        "non-byte string (major type {major_type}) found in indefinite \
+                            length byte string"
+                    )));
                 }
-                Ok(StringValue(bytes.into_any(), length))
             }
         }
     }
 
     fn decode_string<'py>(&mut self, py: Python<'py>, subtype: u8) -> PyResult<DecoderResult<'py>> {
         // Major tag 3
-        match self.decode_length_as_usize(py, subtype)? {
-            None => {
-                // Indefinite length
-                let mut string = PyString::new(py, "");
-                loop {
-                    let (major_type, subtype) = self.read_major_and_subtype(py)?;
-                    let sys_maxsize = *SYS_MAXSIZE.get(py).unwrap();
-                    match (major_type, subtype) {
-                        (3, _) => {
-                            let length = self.decode_length_finite(py, subtype)?;
-                            if length > sys_maxsize {
-                                return Err(CBORDecodeError::new_err(format!(
-                                    "chunk too long in an indefinite text string chunk: {length}"
-                                )));
-                            }
-                            let length = length as usize;
-                            let bytes = self.read(py, length)?;
-                            let decoded = match self.str_errors.as_ref() {
-                                None => PyString::from_bytes(py, bytes.as_slice()),
-                                Some(str_errors) => bytes
-                                    .into_bound_py_any(py)?
-                                    .call_method1(
-                                        intern!(py, "decode"),
-                                        (intern!(py, "utf-8"), str_errors),
-                                    )
-                                    .and_then(|string| string.cast_into().map_err(PyErr::from)),
-                            }?;
-                            string = string.add(decoded)?.cast_into()?;
-                        }
-                        (7, 31) => break Ok(Value(string.into_any())), // break marker
-                        _ => {
-                            return Err(CBORDecodeError::new_err(format!(
-                                "non-text string (major type {major_type}) found in indefinite \
-                                    length text string"
-                            )));
-                        }
+        let length = match self.decode_length_as_usize(py, subtype)? {
+            None => return self.decode_indefinite_string(py),
+            Some(length) => length,
+        };
+
+        // Fast path for the fully buffered case: decode the contiguous payload
+        // in one pass with the configured error strategy.
+        if self.available_bytes >= length {
+            let buffered: &[u8] = self
+                .buffer
+                .as_ref()
+                .expect("read buffer is present")
+                .as_bytes(py);
+            let payload = &buffered[self.read_position..self.read_position + length];
+            let decoded = Self::decode_utf8_payload(py, self.str_errors.as_ref(), payload)?;
+            self.read_position += length;
+            self.available_bytes -= length;
+            return Ok(StringValue(decoded.into_any(), length));
+        }
+
+        let data = self.read_string_payload(py, length)?;
+        let decoded = Self::decode_utf8_payload(py, self.str_errors.as_ref(), &data)?;
+        Ok(StringValue(decoded.into_any(), length))
+    }
+
+    fn decode_indefinite_string<'py>(&mut self, py: Python<'py>) -> PyResult<DecoderResult<'py>> {
+        // Indefinite length text string. Chunk payloads are accumulated in a
+        // Rust buffer in linear time and decoded as a single UTF-8 stream with
+        // the configured `str_errors` strategy; this also handles a multibyte
+        // character split across chunk boundaries correctly.
+        let sys_maxsize = *SYS_MAXSIZE.get(py).unwrap();
+        let mut data = Vec::new();
+        loop {
+            let (major_type, subtype) = self.read_major_and_subtype(py)?;
+            match (major_type, subtype) {
+                (3, _) => {
+                    let length = self.decode_length_finite(py, subtype)?;
+                    if length > sys_maxsize {
+                        return Err(CBORDecodeError::new_err(format!(
+                            "chunk too long in an indefinite text string chunk: {length}"
+                        )));
                     }
+                    self.append_string_bytes(py, &mut data, length as usize)?;
                 }
-            }
-            Some(length) if length <= 65536 => {
-                let bytes = self.read(py, length)?;
-                let decoded_string: Bound<'_, PyAny> = match self.str_errors.as_ref() {
-                    None => PyString::from_bytes(py, bytes.as_slice())?.into_any(),
-                    Some(str_errors) => bytes.into_bound_py_any(py)?.call_method1(
-                        intern!(py, "decode"),
-                        (intern!(py, "utf-8"), str_errors.bind(py)),
-                    )?,
-                };
-                Ok(StringValue(decoded_string, length))
-            }
-            Some(length) => {
-                // Incrementally decode the string, in chunks of 65536 bytes
-                let decoder_class = INCREMENTAL_UTF8_DECODER
-                    .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-                        let decoder = py
-                            .import("codecs")?
-                            .getattr("lookup")?
-                            .call1(("utf-8",))?
-                            .getattr("incrementaldecoder")?;
-                        Ok(decoder.unbind())
-                    })?
-                    .bind(py);
-                let decoder = match self.str_errors.as_ref() {
-                    None => decoder_class.call0()?,
-                    Some(str_errors) => decoder_class.call1((str_errors,))?,
-                };
-                let mut string = PyString::new(py, "").into_any();
-                let mut remaining_length = length;
-                while remaining_length > 0 {
-                    let chunk_size = remaining_length.min(65536);
-                    let chunk = self.read(py, chunk_size)?;
-                    remaining_length -= chunk_size;
-                    let is_final_chunk = remaining_length == 0;
-                    let decoded_chunk =
-                        decoder.call_method1(intern!(py, "decode"), (chunk, is_final_chunk))?;
-                    string = string.add(decoded_chunk)?;
+                (7, 31) => {
+                    let decoded = Self::decode_utf8_payload(py, self.str_errors.as_ref(), &data)?;
+                    break Ok(Value(decoded.into_any()));
                 }
-                Ok(StringValue(string.into_any(), length))
+                _ => {
+                    return Err(CBORDecodeError::new_err(format!(
+                        "non-text string (major type {major_type}) found in indefinite \
+                            length text string"
+                    )));
+                }
             }
         }
     }
